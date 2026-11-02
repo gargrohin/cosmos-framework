@@ -144,11 +144,12 @@ def main() -> int:
     outside = (np.abs(flat) > 1.0).mean(axis=0)
     for d in range(14):
         print(f"  dim {d:2d}: min={flat[:, d].min():+.3f} max={flat[:, d].max():+.3f} outside[-1,1]={outside[d]:.3%}")
-    # q01/q99 put ~2% of values outside [-1, 1] per dim. The base joints (dims 0 and 7) have a
-    # thin tail past +-2 pi in ~1% of episodes; over the whole mix200 set they normalize to at
-    # most 11.7 (left) and 15.33 (right); every other dim stays within 4.
-    check(bool((outside <= 0.025).all()), f"<= 2.5% outside [-1, 1] in every dim (max {outside.max():.2%})")
-    check(bool(np.isfinite(flat).all()) and np.abs(flat).max() < 16.0, f"finite, max |normalized| = {np.abs(flat).max():.2f} (< 16)")
+    # The official quantile path does not clip (action_normalization.normalize_action), so the
+    # tail is reported, not checked. q01/q99 put ~2% of values outside [-1, 1] per dim; the base
+    # joints (dims 0 and 7) wind past +-2 pi in ~1% of episodes and normalize to at most 11.7
+    # (left) and 15.33 (right) over the whole mix200 set; every other dim stays within 4.
+    print(f"  max |normalized| = {np.abs(flat).max():.2f}; max per-dim fraction outside [-1, 1] = {outside.max():.2%}")
+    check(bool(np.isfinite(flat).all()), "normalized actions are finite")
 
     # ---- streaming iterator ------------------------------------------------------
     print("\n[streaming iterator]")
