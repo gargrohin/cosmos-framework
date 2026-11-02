@@ -1,0 +1,53 @@
+# RoboTwin 2.0 (aloha_agilex) action-policy SFT run config for the
+# `action_policy_robotwin_nano` experiment. Same recipe scalars as the LIBERO run
+# (lr 5e-5, warmup 500, cycle 16000, global batch 2048), sized for one node of
+# H100-80GB instead of 2 nodes of H200:
+#   - FSDP over every rank (shard degree -1 = WORLD_SIZE, no HSDP replicate);
+#   - 32 samples per rank per micro-batch (LIBERO's 128 is an H200 bound; 32 is an
+#     unmeasured starting point, so probe memory first);
+#   - grad_accum_iter 16 = 2048 / (32 x 4 GPUs). The launcher recomputes it for
+#     other GPU counts.
+# Env: ROBOTWIN_ROOT, ROBOTWIN_INDEX_CACHE, BASE_CHECKPOINT_PATH, WAN_VAE_PATH,
+# IMAGINAIRE_OUTPUT_ROOT. Launch with examples/launch_sft_action_policy_robotwin_nano.sh.
+
+[job]
+task         = "vfm"
+experiment   = "action_policy_robotwin_nano"
+project      = "cosmos3_action_robotwin"
+group        = "action_sft"
+name         = "action_policy_robotwin_nano"
+wandb_mode   = "disabled"
+
+[model]
+precision = "bfloat16"
+max_num_tokens_after_packing = 74000
+
+[model.parallelism]
+data_parallel_shard_degree     = -1   # FSDP across all ranks on the node
+data_parallel_replicate_degree = 1
+
+[model.activation_checkpointing]
+mode           = "selective"
+save_ops_regex = ["fmha"]
+
+[model.tokenizer]
+vae_path = "${oc.env:WAN_VAE_PATH}"
+
+[optimizer]
+lr = 5.0e-05
+
+[scheduler]
+cycle_lengths = [16000]
+warm_up_steps = [500]
+
+[dataloader_train]
+max_samples_per_batch = 32
+
+[trainer]
+max_iter        = 5000    # 5000 x 2048 = 10.2M samples, about GR00T mix200_150k's 9.6M (150k x 64)
+logging_iter    = 10
+grad_accum_iter = 16      # global batch = 32 samples x 4 ranks x 16 = 2048
+
+[checkpoint]
+load_path = "${oc.env:BASE_CHECKPOINT_PATH}"
+save_iter = 500
