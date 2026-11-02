@@ -26,6 +26,7 @@ from cosmos_framework.data.generator.action.datasets.robocasa_lerobot_dataset im
     DEFAULT_ALL_ATOMIC_TASKS,
     RoboCasaLeRobotDataset,
 )
+from cosmos_framework.data.generator.action.datasets.robotwin_lerobot_dataset import RoboTwinLeRobotDataset
 from cosmos_framework.data.generator.action.utils.transforms import ActionTransformPipeline
 
 
@@ -356,6 +357,62 @@ def get_action_libero_sft_dataset(
         pose_coordinate_frame=pose_coordinate_frame,
         action_normalization=action_normalization,
         action_stats_path=action_stats_path,
+    )
+    transform = ActionTransformPipeline(
+        tokenizer_config=tokenizer_config,
+        cfg_dropout_rate=cfg_dropout_rate,
+        max_action_dim=max_action_dim,
+        append_viewpoint_info=append_viewpoint_info,
+        append_duration_fps_timestamps=append_duration_fps_timestamps,
+        append_resolution_info=append_resolution_info,
+        append_idle_frames=append_idle_frames,
+        format_prompt_as_json=format_prompt_as_json,
+    )
+    sft = ActionSFTDataset(dataset, transform, resolution)
+    if iterable_shuffle:
+        return ActionIterableShuffleDataset(sft, seed=episode_shuffle_seed)
+    return sft
+
+
+def get_action_robotwin_sft_dataset(
+    *,
+    root: str,
+    index_cache_path: str | None = None,
+    action_stats_path: str | None = None,
+    fps: float = 15.0,
+    chunk_length: int = 16,
+    mode: str = "wam",
+    use_state: bool = True,
+    action_normalization: str | None = "quantile",
+    resolution: str | int | None = "256",
+    max_action_dim: int = 64,
+    tokenizer_config: dict | None = None,
+    cfg_dropout_rate: float = 0.1,
+    append_viewpoint_info: bool = True,
+    append_duration_fps_timestamps: bool = True,
+    append_resolution_info: bool = True,
+    append_idle_frames: bool = True,
+    format_prompt_as_json: bool = False,
+    iterable_shuffle: bool = False,
+    episode_shuffle_seed: int = 42,
+) -> Dataset:
+    """Build the RoboTwin ``aloha_agilex`` action-policy SFT dataset.
+
+    Feeds ``RoboTwinLeRobotDataset`` (14-D absolute joint positions with the current state as
+    a conditioning row, ``quantile``-normalized; head + two wrist cameras composed into a
+    360x320 ``concat_view``) through ``ActionTransformPipeline``. ``root`` is a local LeRobot
+    v2.1 dir. Keep ``resolution="256"``: auto-detection would pick the 480 tier for a
+    360x320 canvas (min side > 256) and pad it to 640x640.
+    """
+    dataset = RoboTwinLeRobotDataset(
+        root=root,
+        fps=fps,
+        chunk_length=chunk_length,
+        mode=mode,
+        use_state=use_state,
+        action_normalization=action_normalization,
+        action_stats_path=action_stats_path,
+        index_cache_path=index_cache_path,
     )
     transform = ActionTransformPipeline(
         tokenizer_config=tokenizer_config,
