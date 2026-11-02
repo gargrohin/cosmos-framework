@@ -144,7 +144,10 @@ def main() -> int:
     outside = (np.abs(flat) > 1.0).mean(axis=0)
     for d in range(14):
         print(f"  dim {d:2d}: min={flat[:, d].min():+.3f} max={flat[:, d].max():+.3f} outside[-1,1]={outside[d]:.3%}")
-    check(np.abs(flat).max() < 10.0, f"max |normalized| = {np.abs(flat).max():.2f} (< 10)")
+    # q01/q99 put ~2% of values outside [-1, 1] per dim. The base joints (dims 0 and 7) have a
+    # thin tail past +-2 pi in ~1% of episodes (normalized up to ~11 over the whole dataset).
+    check(bool((outside <= 0.025).all()), f"<= 2.5% outside [-1, 1] in every dim (max {outside.max():.2%})")
+    check(bool(np.isfinite(flat).all()) and np.abs(flat).max() < 15.0, f"finite, max |normalized| = {np.abs(flat).max():.2f} (< 15)")
 
     # ---- streaming iterator ------------------------------------------------------
     print("\n[streaming iterator]")
