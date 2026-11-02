@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+import contextlib
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import cattrs
 import cattrs.preconf.json
 import safetensors.torch
 import torch
+from omegaconf import DictConfig, open_dict
 from PIL import Image
 from qwen_vl_utils.vision_process import smart_nframes
 from torch.utils._pytree import tree_map_only
@@ -1807,13 +1809,16 @@ class OmniInference(Inference):
         # Runtime-only policy: preserve immutable published checkpoint files and the shared
         # argument-builder signature. CLI, Ray and Python callers all use pipe.model_config.
         checkpoint_hf = setup_args.checkpoint_hf
-        setattr(
-            model.config,
-            "_auto_camera_fps",
-            auto_camera_fps(
-                exported_metadata, repository=checkpoint_hf.repository if checkpoint_hf is not None else None
-            ),
-        )
+        # A DCP checkpoint loaded through a MODULE experiment config gives a structured
+        # DictConfig, which rejects new keys unless opened.
+        with open_dict(model.config) if isinstance(model.config, DictConfig) else contextlib.nullcontext():
+            setattr(
+                model.config,
+                "_auto_camera_fps",
+                auto_camera_fps(
+                    exported_metadata, repository=checkpoint_hf.repository if checkpoint_hf is not None else None
+                ),
+            )
         pipe = cls(setup_args=setup_args, model=model, vae_decode_stream=vae_decode_stream, **kwargs)
         pipe.per_view_captions = exported_per_view_captions
         pipe.per_view_caption_task = exported_per_view_caption_task
