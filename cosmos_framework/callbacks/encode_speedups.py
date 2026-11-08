@@ -157,10 +157,22 @@ class EncodeSpeedups(Callback):
         torch.set_num_threads(num_threads)
 
     # ---- the encode itself (same ops as OmniMoTModel._normalize_video_databatch_inplace + _encode_vision_item)
-    def _normalize(self, item: torch.Tensor) -> torch.Tensor:
-        if item.ndim != 5:
-            item = torch.stack([item])  # [1,C,T,H,W]
-        return item.to(**self._model.tensor_kwargs_fp32) / 127.5 - 1.0  # [1,C,T,H,W]
+    def _normalize(self, item) -> torch.Tensor:
+        # OmniMoTModel._normalize_video_databatch_inplace, both branches: the packing loader hands each sample's
+        # video as a one-element list ([C,T,H,W]); a bare tensor is stacked to [1,C,T,H,W] unless already 5-D
+        if isinstance(item, torch.Tensor):
+            if item.ndim != 5:
+                item = torch.stack([item])  # [1,C,T,H,W]
+            return item.to(**self._model.tensor_kwargs_fp32) / 127.5 - 1.0  # [1,C,T,H,W]
+        return torch.stack(item).to(**self._model.tensor_kwargs_fp32) / 127.5 - 1.0  # [1,C,T,H,W]
+
+    @staticmethod
+    def _uint8_tensors(item) -> list[torch.Tensor] | None:
+        if isinstance(item, torch.Tensor):
+            return [item] if item.dtype == torch.uint8 else None
+        if isinstance(item, (list, tuple)) and len(item) == 1 and isinstance(item[0], torch.Tensor):
+            return [item[0]] if item[0].dtype == torch.uint8 else None
+        return None
 
     def _encode_states(self, states: list[torch.Tensor], encode) -> list[torch.Tensor]:
         """``[model._encode_vision_item(s, num_views=1) for s in states]`` for floating-point states, optionally
@@ -199,6 +211,8 @@ class EncodeSpeedups(Callback):
         balance_vae_encode: bool = False,
     ):
         pending = self._pending.pop(id(raw_state_vision), None)
+        if pending is None and self.overlap:
+            self._add("step_encoded_without_lookahead", 1)
         if pending is not None:
             t0 = time.perf_counter()
             latents, done = pending["future"].result()
@@ -244,13 +258,21 @@ class EncodeSpeedups(Callback):
     def _submit(self, batch: dict[str, Any]) -> None:
         key = self._model.input_video_key
         videos = batch.get(key)
-        if (
-            not isinstance(videos, list)
-            or "enable_per_camera_vae_encoding" in batch
-            or batch.get("is_preprocessed") is True
-            or not all(torch.is_tensor(v) and v.dtype == torch.uint8 for v in videos)
-        ):
-            return  # not the path this speedup covers: the step encodes normally
+        reason = None
+        if not isinstance(videos, list):
+            reason = f"'{key}' is {type(videos).__name__}, not a list"
+        elif "enable_per_camera_vae_encoding" in batch:
+            reason = "per-camera VAE encoding"
+        elif batch.get("is_preprocessed") is True:
+            reason = "batch already normalized"
+        elif any(self._uint8_tensors(v) is None for v in videos):
+            reason = "an item is not one uint8 clip"
+        if reason is not None:  # not the path this speedup covers: the step encodes normally
+            self._add("lookahead_skipped", 1)
+            if not getattr(self, "_warned_skip", False):
+                self._warned_skip = True
+                log.warning(f"EncodeSpeedups: overlap skipped for a batch ({reason}); it is encoded in the step.", rank0_only=False)
+            return
         items = list(videos)  # the step later replaces the list's elements with normalized copies
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream())  # after the batch's host-to-device copies
@@ -260,13 +282,15 @@ class EncodeSpeedups(Callback):
             future = Future()
             future.set_result(self._encode_on_side_stream(items, ready))
         self._pending[id(videos)] = {"future": future}
+        self._add("lookahead_submitted", 1)
 
     def _encode_on_side_stream(self, items: list[torch.Tensor], ready: torch.cuda.Event):
         side = self._side_stream
         with torch.cuda.stream(side), torch.no_grad(), torch.profiler.record_function("PH::vae_encode_worker"):
             side.wait_event(ready)
             for item in items:
-                item.record_stream(side)  # allocated on the main stream; read here
+                for t in self._uint8_tensors(item):
+                    t.record_stream(side)  # allocated on the main stream; read here
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
             start.record(side)
