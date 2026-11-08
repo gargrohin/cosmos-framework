@@ -48,6 +48,14 @@ def _bytes(tensors) -> int:
     return sum(_local(t).numel() * _local(t).element_size() for t in tensors if t is not None)
 
 
+def _torch_optimizers(optimizer) -> list:
+    """The torch optimizers behind ``optimizer`` (a plain optimizer or an iterable container of them,
+    e.g. ``OptimizersContainer``, which builds one optimizer per device mesh)."""
+    if hasattr(optimizer, "state") and hasattr(optimizer, "param_groups"):
+        return [optimizer]
+    return list(optimizer)
+
+
 class NoSaveCheckpointer(DistributedCheckpointer):
     """``DistributedCheckpointer`` that loads normally and never saves (benchmark runs only)."""
 
@@ -242,7 +250,8 @@ class PhaseProfiler(Callback):
     def on_before_optimizer_step(self, model, optimizer, scheduler, grad_scaler, iteration: int = 0) -> None:
         self._optimizer = optimizer
         if self._grad_bytes is None:
-            self._grad_bytes = _bytes([p.grad for g in optimizer.param_groups for p in g["params"]])
+            net = getattr(model, "net", model)
+            self._grad_bytes = _bytes([p.grad for p in net.parameters() if p.requires_grad])
         self._mark("opt_start")
         self._ranges.enter("PH::optimizer")
         torch.cuda.reset_peak_memory_stats()
@@ -353,7 +362,13 @@ class PhaseProfiler(Callback):
             "grad_local_gb": (self._grad_bytes or 0) / _GB,
         }
         if self._optimizer is not None and "optim_state_local_gb" not in self._static:
-            st = [t for s in self._optimizer.state.values() for t in s.values() if isinstance(t, torch.Tensor)]
+            st = [
+                t
+                for o in _torch_optimizers(self._optimizer)
+                for s in o.state.values()
+                for t in s.values()
+                if isinstance(t, torch.Tensor)
+            ]
             self._static["optim_state_local_gb"] = _bytes(st) / _GB
         stats = torch.cuda.memory_stats()
         mem["num_alloc_retries"] = int(stats.get("num_alloc_retries", 0))
