@@ -2491,6 +2491,10 @@ class Qwen3VLTextForCausalLM(Qwen3VLPreTrainedModel):
         # PretrainedConfig contract intact.
 
         super().__init__(config.full_config)
+        # ``freeze_und`` is set on the wrapper (create_vlm_config's overrides) but not folded into the
+        # materialized HF config; carry it over so the network (text-stream detach) and the FLOP accounting
+        # (callbacks/mfu.py) read the configured value.
+        self.config.freeze_und = bool(getattr(config, "freeze_und", False))
 
         text_config = config.text_config
         self.model = Qwen3VLTextModel(
