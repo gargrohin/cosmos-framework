@@ -241,7 +241,11 @@ def apply_ac(
         return
 
     layers = model.model.layers
-    for layer_id, transformer_block in layers.named_children():
+    skip_last = int(getattr(config, "skip_last_n_layers", 0) or 0)
+    num_layers = len(layers)
+    for index, (layer_id, transformer_block) in enumerate(layers.named_children()):
+        if skip_last > 0 and index >= num_layers - skip_last:
+            continue  # opt-in: keep this layer's activations (no recompute in the backward)
         transformer_block = apply_ac_to_module(
             transformer_block,
             config,

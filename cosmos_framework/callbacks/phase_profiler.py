@@ -56,6 +56,31 @@ def _torch_optimizers(optimizer) -> list:
     return list(optimizer)
 
 
+def _digest(t: torch.Tensor) -> torch.Tensor:
+    """Order-independent integer digest of a tensor's bytes (int64 arithmetic wraps, so it is exact on any device)."""
+    b = _local(t).detach().contiguous().reshape(-1).view(torch.uint8)
+    v = (b.view(torch.int32) if b.numel() % 4 == 0 else b).to(torch.int64)
+    w = torch.arange(v.numel(), device=v.device, dtype=torch.int64) % 1000003 + 1
+    return (v * w).sum() + v.sum() * 1000033 + v.numel()
+
+
+def _digest_list(items) -> torch.Tensor | None:
+    out = None
+    for k, item in enumerate(items or []):
+        if isinstance(item, (list, tuple)):
+            d = _digest_list(item)
+        elif torch.is_tensor(item):
+            d = _digest(item)
+        else:
+            continue
+        if d is None:
+            continue
+        d = d.to("cpu") if out is not None and out.device != d.device else d
+        term = d * (k + 7919)
+        out = term if out is None else (out.to(term.device) + term)
+    return out
+
+
 class NoSaveCheckpointer(DistributedCheckpointer):
     """``DistributedCheckpointer`` that loads normally and never saves (benchmark runs only)."""
 
@@ -86,12 +111,16 @@ class PhaseProfiler(Callback):
         profile_iteration: int = -1,
         export_ranks: list[int] | None = None,
         record_shapes: bool = True,
+        equiv: bool = False,
     ) -> None:
         super().__init__()
         self.out_dir = out_dir
         self.profile_iteration = int(profile_iteration)
         self.export_ranks = list(export_ranks) if export_ranks is not None else [0]
         self.record_shapes = bool(record_shapes)
+        # equiv: per micro-batch digests of the model's inputs and of the encoder latents, the loss, and the
+        # update's pre-clip gradient norm, for equivalence checks between runs (adds a little GPU work).
+        self.equiv = bool(equiv)
         self._rank = 0
         self._micro: list[dict[str, Any]] = []
         self._cur: dict[str, Any] | None = None
@@ -129,16 +158,30 @@ class PhaseProfiler(Callback):
             if cur is None:
                 return original(*args, **kwargs)
             cb._ranges.enter(f"PH::{key}")
+            if key == "prepare_data" and cb.equiv and args and isinstance(args[0], dict):
+                batch = args[0]
+                cur["digest"]["video"] = _digest_list(batch.get(cb._model.input_video_key))
+                cur["digest"]["text_token_ids"] = _digest_list(batch.get("text_token_ids"))
+                cur["digest"]["action"] = _digest_list(batch.get("action"))
             start = cb._ev()
             if key == "prepare_data":
                 torch.cuda.reset_peak_memory_stats()
             t0 = time.perf_counter()
+            tt0 = time.thread_time()
+            result = None
             try:
-                return original(*args, **kwargs)
+                result = original(*args, **kwargs)
+                return result
             finally:
                 end = cb._ev()
                 cur["pairs"].setdefault(key, []).append((start, end))
                 cur["cpu_sum"][key] = cur["cpu_sum"].get(key, 0.0) + time.perf_counter() - t0
+                # CPU time this thread actually ran (vs wall above): a gap means waiting (GIL, scheduler)
+                cur["cpu_sum"][key + "_thread_cpu"] = cur["cpu_sum"].get(key + "_thread_cpu", 0.0) + (
+                    time.thread_time() - tt0
+                )
+                if key == "prepare_data" and cb.equiv and isinstance(result, tuple) and len(result) > 2:
+                    cur["digest"]["latents_vision"] = _digest_list(getattr(result[2], "x0_tokens_vision", None))
                 if key == "prepare_data":
                     cur["peak"]["prepare_data"] = torch.cuda.max_memory_allocated()
                     torch.cuda.reset_peak_memory_stats()
@@ -217,7 +260,7 @@ class PhaseProfiler(Callback):
                 self._iter_start_cpu - self._last_end_cpu if self._last_end_cpu is not None else None
             )
             self._iter_start_alloc = torch.cuda.memory_allocated()
-        self._cur = {"ev": {}, "cpu": {}, "pairs": {}, "cpu_sum": {}, "peak": {}, "tokens": {}}
+        self._cur = {"ev": {}, "cpu": {}, "pairs": {}, "cpu_sum": {}, "peak": {}, "tokens": {}, "digest": {}}
         self._mark("data_start")
         self._ranges.enter("PH::data")
 
@@ -237,6 +280,8 @@ class PhaseProfiler(Callback):
             self._cur["peak"]["forward_after_prepare"] = torch.cuda.max_memory_allocated()
 
     def on_before_backward(self, model, loss, iteration: int = 0) -> None:
+        if self.equiv and self._cur is not None and torch.is_tensor(loss):
+            self._cur["loss"] = loss.detach().float().clone()
         self._mark("bwd_start")
         self._ranges.enter("PH::backward")
         torch.cuda.reset_peak_memory_stats()
@@ -246,6 +291,14 @@ class PhaseProfiler(Callback):
         self._ranges.exit()
         if self._cur is not None:
             self._cur["peak"]["backward"] = torch.cuda.max_memory_allocated()
+            accum = int(self.config.trainer.grad_accum_iter)
+            if self.equiv and len(self._micro) + 1 == accum:  # last micro-batch: gradients complete, not yet clipped
+                net = getattr(model, "net", model)
+                grads = [p.grad for p in net.parameters() if p.grad is not None]
+                norm = torch.nn.utils.get_total_norm(grads, norm_type=2.0, foreach=True)
+                if hasattr(norm, "full_tensor"):
+                    norm = norm.full_tensor()
+                self._cur["grad_norm"] = norm.detach().double()
 
     def on_before_optimizer_step(self, model, optimizer, scheduler, grad_scaler, iteration: int = 0) -> None:
         self._optimizer = optimizer
@@ -340,6 +393,8 @@ class PhaseProfiler(Callback):
             add(cpu, "data_wait", c["data_end"] - c["data_start"])
             add(cpu, "data_and_gap", c["fwd_start"] - prev_cpu)
             add(cpu, "vae_encode", m["cpu_sum"].get("vae_encode", 0.0))
+            add(cpu, "vae_encode_thread_cpu", m["cpu_sum"].get("vae_encode_thread_cpu", 0.0))
+            add(cpu, "prepare_data_thread_cpu", m["cpu_sum"].get("prepare_data_thread_cpu", 0.0))
             add(cpu, "prepare_data", m["cpu_sum"].get("prepare_data", 0.0))
             add(cpu, "forward_total", c["fwd_end"] - c["fwd_start"])
             add(cpu, "backward", c["bwd_end"] - c["bwd_start"])
@@ -352,6 +407,15 @@ class PhaseProfiler(Callback):
         add(gpu, "iteration_tail", el(prev_ev, end_ev))
         total = el(self._iter_start_ev, end_ev)
         tokens = [m["tokens"] for m in self._micro]
+        equiv = None
+        if self.equiv:
+            equiv = {
+                "digests": [{k: (int(v.item()) if v is not None else None) for k, v in m["digest"].items()} for m in self._micro],
+                "loss_hex": [float(m["loss"].item()).hex() if "loss" in m else None for m in self._micro],
+                "grad_norm_hex": next(
+                    (float(m["grad_norm"].item()).hex() for m in self._micro if "grad_norm" in m), None
+                ),
+            }
         mem = {
             "peak_allocated_gb": max(peaks.values()) / _GB if peaks else 0.0,
             "peak_by_phase_gb": {k: v / _GB for k, v in peaks.items()},
@@ -385,6 +449,7 @@ class PhaseProfiler(Callback):
             "mem": mem,
             "static": self._static,
             "tokens": tokens,
+            "equiv": equiv,
         }
 
     def _export_profile(self, iteration: int) -> None:

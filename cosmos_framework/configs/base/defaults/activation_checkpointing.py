@@ -89,6 +89,11 @@ class ActivationCheckpointingConfig:
     # the behaviour every existing config already has.
     save_only_marked_ops: bool = False
 
+    # Leave the last N decoder layers of the MoT stack without activation checkpointing (opt-in, default 0 =
+    # every layer checkpointed). Those layers keep their activations for the backward instead of recomputing
+    # them: same math, more memory. Only read by ``parallelize_unified_mot.apply_ac``.
+    skip_last_n_layers: int = 0
+
     # Stash and restore RNG state across recompute boundaries. Required for
     # deterministic output vs. non-checkpointed passes; slower otherwise.
     preserve_rng_state: bool = True

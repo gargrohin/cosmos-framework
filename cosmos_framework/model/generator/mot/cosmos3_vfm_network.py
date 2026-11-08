@@ -1806,6 +1806,14 @@ class Cosmos3VFMNetwork(PreTrainedModel):
         # stays live across the entire transformer for nothing.
         del packed_sequence
 
+        # ``freeze_und`` (opt-in): the text (understanding) stream is split out of the packed sequence above,
+        # which the vision/action embeddings make require grad, so without this the whole text pathway is
+        # recorded by autograd and its backward runs (input gradients through every frozen text layer, and
+        # the text self-attention backward) although no trainable parameter sits on it. Detaching it here
+        # keeps the forward values, and the trainable parameters' gradients, unchanged.
+        if torch.is_grad_enabled() and getattr(getattr(self.language_model, "config", None), "freeze_und", False):
+            input_pack["causal_seq"] = input_pack["causal_seq"].detach()
+
         # Keep multiview preparation in a separate frame. Mask construction temporarily aliases
         # the full padded hidden-state streams; those aliases must leave scope before input_pack is
         # replaced by its cloned CP-local pack, or they will pin the full backing allocations
