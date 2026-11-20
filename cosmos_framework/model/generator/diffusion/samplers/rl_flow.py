@@ -235,6 +235,8 @@ class RLFlowScorer(torch.nn.Module):
     mean per item in ``self.ref_mean``. Returns the starting noise unchanged (the outputs are unused).
     """
 
+    input_requires_grad = False  # set True to make the recorded state a grad leaf (debug aid)
+
     def __init__(self, base_cfg, capture: dict, items: list[Transition], *, grad: bool = False, ref_context=None):
         super().__init__()
         self.cfg = base_cfg
@@ -263,7 +265,8 @@ class RLFlowScorer(torch.nn.Module):
             x_next = it.x_next.to(device, torch.float32)
             t = timesteps[it.step].reshape(1, 1)
             with torch.enable_grad() if self.grad else nullcontext():
-                v = velocity_fn([x], t)[0].float()
+                x_in = x.clone().requires_grad_(True) if (self.grad and self.input_requires_grad) else x
+                v = velocity_fn([x_in], t)[0].float()
                 mean = transition_mean(x, v, it.sigma, it.sigma_next, it.std, free)
                 self.logp.append(gaussian_logp(x_next, mean, it.std, free))
                 self.mean.append(mean)
