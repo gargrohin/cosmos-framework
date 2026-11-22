@@ -204,6 +204,7 @@ class RoboTwinLeRobotDataset(ActionBaseDataset):
         action_normalization: str | None = "quantile",
         action_stats_path: str | None = None,
         index_cache_path: str | None = None,
+        episode_repeats_path: str | None = None,
     ) -> None:
         # ActionBaseDataset.__init__ parses LeRobot v3.0 metadata (meta/tasks.parquet, ...). This
         # dataset is v2.1, so set here the fields the base-class helpers read
@@ -247,6 +248,16 @@ class RoboTwinLeRobotDataset(ActionBaseDataset):
         self._chunks_size = int(self._info["chunks_size"])
         # Windows need chunk_length + 1 frames inside one episode: length - chunk_length per episode.
         self._valid_cum = np.cumsum(np.maximum(0, self._ep_length - self._chunk_length)).astype(np.int64)
+        # Optional per-episode repeat counts (JSON {"<episode_index>": int >= 0}, every episode listed): the episode's
+        # block appears that many times in the streaming order (0 drops it). Sampling weights for weighted fine-tuning.
+        self._repeats: np.ndarray | None = None
+        if episode_repeats_path:
+            reps = {int(k): int(v) for k, v in json.loads(Path(episode_repeats_path).read_text()).items()}
+            if set(reps) != {int(ep) for ep in self._ep_index} or min(reps.values()) < 0:
+                raise ValueError(f"{episode_repeats_path} must list every episode of {root} with a count >= 0")
+            self._repeats = np.array([reps[int(ep)] for ep in self._ep_index], dtype=np.int64)
+            if int((self._repeats * np.maximum(0, self._ep_length - self._chunk_length)).sum()) == 0:
+                raise ValueError(f"{episode_repeats_path} leaves no windows")
 
         # Per-worker cache of the decoded episode currently being streamed.
         self._cached_episode: int | None = None
@@ -256,6 +267,12 @@ class RoboTwinLeRobotDataset(ActionBaseDataset):
             f"Loaded RoboTwin dataset root={self._root} fps={self._fps} episodes={len(self._ep_index)} "
             f"frames={len(self._state)} windows={len(self)} chunk_length={self._chunk_length} "
             f"use_state={self._use_state} normalization={action_normalization} stats={self._stats_file}"
+            + (
+                ""
+                if self._repeats is None
+                else f" episode_repeats={episode_repeats_path} (kept episodes {int((self._repeats > 0).sum())}, "
+                f"copies {int(self._repeats.sum())}, blocks {len(self.get_shuffle_blocks())})"
+            )
         )
 
     # ---- spec / stats -------------------------------------------------------
@@ -290,9 +307,10 @@ class RoboTwinLeRobotDataset(ActionBaseDataset):
         """Per-episode ``(start, length)`` flat-index blocks for ``ActionIterableShuffleDataset``."""
         blocks: list[tuple[int, int]] = []
         prev = 0
-        for c in self._valid_cum.tolist():
+        for pos, c in enumerate(self._valid_cum.tolist()):
             if c > prev:
-                blocks.append((prev, c - prev))
+                copies = 1 if self._repeats is None else int(self._repeats[pos])
+                blocks.extend([(prev, c - prev)] * copies)
             prev = c
         return blocks
 

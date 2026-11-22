@@ -29,7 +29,7 @@
 #   ROBOTWIN_INDEX_CACHE=<...>/RoboTwin-mix200-aloha_agilex-joint.index.npz \
 #     bash examples/launch_sft_action_policy_robotwin_nano.sh
 
-TOML_FILE="examples/toml/sft_config/action_policy_robotwin_nano.toml"
+TOML_FILE="${TOML_FILE:-examples/toml/sft_config/action_policy_robotwin_nano.toml}"   # awr: overridable
 : "${BASE_CHECKPOINT_PATH:=examples/checkpoints/Cosmos3-Nano}"
 : "${CUDA_VISIBLE_DEVICES:?set CUDA_VISIBLE_DEVICES to the GPUs to train on}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID

@@ -395,6 +395,7 @@ def get_action_robotwin_sft_dataset(
     format_prompt_as_json: bool = False,
     iterable_shuffle: bool = False,
     episode_shuffle_seed: int = 42,
+    episode_repeats_path: str | None = None,
 ) -> Dataset:
     """Build the RoboTwin ``aloha_agilex`` action-policy SFT dataset.
 
@@ -402,8 +403,11 @@ def get_action_robotwin_sft_dataset(
     a conditioning row, ``quantile``-normalized; head + two wrist cameras composed into a
     360x320 ``concat_view``) through ``ActionTransformPipeline``. ``root`` is a local LeRobot
     v2.1 dir. Keep ``resolution="256"``: auto-detection would pick the 480 tier for a
-    360x320 canvas (min side > 256) and pad it to 640x640.
+    360x320 canvas (min side > 256) and pad it to 640x640. ``episode_repeats_path``: optional
+    JSON of per-episode repeat counts for the streaming order (``iterable_shuffle=True``); 0 drops an episode.
     """
+    if episode_repeats_path and not iterable_shuffle:
+        raise ValueError("episode_repeats_path only acts on the streaming order: set iterable_shuffle=True")
     dataset = RoboTwinLeRobotDataset(
         root=root,
         fps=fps,
@@ -413,6 +417,7 @@ def get_action_robotwin_sft_dataset(
         action_normalization=action_normalization,
         action_stats_path=action_stats_path,
         index_cache_path=index_cache_path,
+        episode_repeats_path=episode_repeats_path,
     )
     transform = ActionTransformPipeline(
         tokenizer_config=tokenizer_config,

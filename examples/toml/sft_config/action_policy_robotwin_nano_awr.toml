@@ -1,0 +1,66 @@
+# RoboTwin 2.0 (aloha_agilex) action-policy SFT plus a rollout stream (advantage-weighted fine-tuning):
+# experiment `action_policy_robotwin_nano_awr` = `action_policy_robotwin_nano` + datasets.rollouts (env ROLLOUT_ROOT,
+# ROLLOUT_INDEX_CACHE, ROLLOUT_REPEATS). Everything below is a copy of action_policy_robotwin_nano.toml. Launch with
+# TOML_FILE=examples/toml/sft_config/action_policy_robotwin_nano_awr.toml examples/launch_sft_action_policy_robotwin_nano.sh.
+#
+# Schedule: NVIDIA's LIBERO recipe unchanged (faithful baseline). LambdaLinear, lr 5e-5,
+# warmup 500, cycle 16000 (linear decay from iter 500 to 16000, so at iter 5000 the LR is
+# still (16000 - 5000) / (16000 - 500) = 0.71 x peak; a decay-to-0 variant is a separate
+# experiment). FusedAdam betas
+# (0.9, 0.99), eps 1e-8, weight decay 0.05 and the 5x LR on the action heads come from
+# the experiment (action_policy_robotwin_nano.py, copied from action_policy_libero_nano).
+# max_iter 5000 = NVIDIA's libero-all length; at ~2048 samples/iter that is ~10.2M
+# samples, about GR00T mix200_150k's 9.6M (150k x 64). Checkpoint every 500 iters.
+#
+# Parallelism: one node, FSDP over all ranks (shard degree -1 = WORLD_SIZE, no HSDP
+# replicate), 32 samples per rank per micro-batch (LIBERO's 128 is an H200 bound;
+# 32 for H100-80GB is an estimate, so probe memory first). The launcher sets
+#   grad_accum_iter = round(2048 / (32 x num_GPUs)),  global batch = 32 x num_GPUs x grad_accum:
+#     4 GPUs: 32 x 4 x 16 = 2048     5 GPUs: 32 x 5 x 13 = 2080
+#     6 GPUs: 32 x 6 x 11 = 2112     8 GPUs: 32 x 8 x  8 = 2048
+# The value below is the 5-GPU default; the launcher always overrides it.
+#
+# Env: ROBOTWIN_ROOT, ROBOTWIN_INDEX_CACHE, BASE_CHECKPOINT_PATH, WAN_VAE_PATH,
+# IMAGINAIRE_OUTPUT_ROOT.
+
+[job]
+task         = "vfm"
+experiment   = "action_policy_robotwin_nano_awr"
+project      = "cosmos3_action_robotwin"
+group        = "action_sft"
+name         = "action_policy_robotwin_nano"
+wandb_mode   = "disabled"
+
+[model]
+precision = "bfloat16"
+max_num_tokens_after_packing = 74000
+
+[model.parallelism]
+data_parallel_shard_degree     = -1   # FSDP across all ranks on the node (= WORLD_SIZE)
+data_parallel_replicate_degree = 1
+
+[model.activation_checkpointing]
+mode           = "selective"
+save_ops_regex = ["fmha"]
+
+[model.tokenizer]
+vae_path = "${oc.env:WAN_VAE_PATH}"
+
+[optimizer]
+lr = 5.0e-05
+
+[scheduler]
+cycle_lengths = [16000]
+warm_up_steps = [500]
+
+[dataloader_train]
+max_samples_per_batch = 32
+
+[trainer]
+max_iter        = 5000
+logging_iter    = 10
+grad_accum_iter = 13      # 5 GPUs: 32 x 5 x 13 = 2080 (launcher recomputes per GPU count)
+
+[checkpoint]
+load_path = "${oc.env:BASE_CHECKPOINT_PATH}"
+save_iter = 500
